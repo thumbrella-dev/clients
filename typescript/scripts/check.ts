@@ -2,10 +2,11 @@
  * check.ts - pretty-print Thumbrella results for one or more URLs.
  *
  * Usage:
- *   npx tsx scripts/check.ts <url> [url ...]
+ *   npx tsx scripts/check.ts [--uncached] <url> [url ...]
  */
 
 import { Client, Result } from "../src/index.js";
+import type { ThumbRequest } from "../src/index.js";
 
 //  ANSI helpers (zero dependencies)
 
@@ -85,7 +86,8 @@ function printResult(r: Result): void {
 
   const parts = [
     r.httpStatus != null ? kv("http_status", String(r.httpStatus)) : null,
-    r.message !== null ? kv("message", r.message) : kv("pin", r.pin ?? ""),
+    r.message !== null ? kv("message", r.message) : null,
+    r.pin !== null || r.message === null ? kv("pin", r.pin ?? "") : null,
   ].filter(Boolean).join("  ");
   console.log(`  ${parts}`);
 
@@ -120,15 +122,42 @@ function printResult(r: Result): void {
   console.log();
 }
 
+const USAGE = "usage: npx tsx scripts/check.ts [--uncached] <url> [url ...]";
+
 async function main(): Promise<void> {
-  const urls = process.argv.slice(2);
+  let uncached = false;
+  const urls: string[] = [];
+
+  for (const arg of process.argv.slice(2)) {
+    if (arg === "--uncached") {
+      uncached = true;
+    } else if (arg === "--help" || arg === "-h") {
+      console.log(USAGE);
+      console.log("  --uncached  bypass the cache for every request");
+      return;
+    } else if (arg.startsWith("-") && arg !== "-") {
+      console.error(`unknown option: ${arg}`);
+      console.error(USAGE);
+      process.exit(2);
+    } else {
+      urls.push(arg);
+    }
+  }
+
   if (urls.length === 0) {
-    console.error("usage: npx tsx scripts/check.ts <url> [url ...]");
+    console.error(USAGE);
     process.exit(2);
   }
 
   const tbr = await new Client().verify();
-  const results = await tbr.batch(urls);
+
+  // Bypassing the cache means sending request objects rather than bare URLs;
+  // the `"uncached"` sentinel is the client's documented cache bypass.
+  const requests: readonly ThumbRequest[] = uncached
+    ? urls.map((url) => ({ url, cache: "uncached" }))
+    : urls;
+
+  const results = await tbr.batch(requests);
   for (const r of results) {
     printResult(r);
   }
