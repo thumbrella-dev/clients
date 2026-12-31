@@ -42,6 +42,7 @@ class ConnectTests(unittest.TestCase):
             }
             self.assertIs(client.verify(), client)
             request.assert_called_once()
+            self.assertEqual(request.call_args.args[:2], ("GET", "https://server.test/check"))
 
 
 if __name__ == "__main__":

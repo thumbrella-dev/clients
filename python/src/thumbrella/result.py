@@ -90,9 +90,8 @@ class Result:
             media_data = data.get("media")
             if media_data is not None:
                 media_data = dict(media_data)
-                media_data.setdefault("url", self.url)
             else:
-                media_data = {"url": self.url}
+                media_data = {}
             self.media = Media(media_data, thumbnail=thumbnail)
 
     @classmethod
@@ -139,11 +138,6 @@ class Result:
         """True for a successful final result or an intermediate preview."""
         return self.status in (Status.SUCCESS, Status.INTERMEDIATE)
 
-    def is_fresh(self) -> bool:
-        """Compatibility convenience; prefer ``Media.is_fresh()``."""
-        return self.media is not None and self.media.is_fresh()
-
-
 class Media:
     """Data from the ``Result`` that describes the source media.
 
@@ -174,7 +168,7 @@ class Media:
 
    """
 
-    __slots__ = ("url", "thumbnail", "mime", "file_size", "kind",
+    __slots__ = ("thumbnail", "mime", "file_size", "kind",
                  "extension", "properties", "cache", "placeholder", "__weakref__")
 
     def __init__(
@@ -183,7 +177,6 @@ class Media:
         *,
         thumbnail: EncodedJpeg | None = None,
     ) -> None:
-        self.url: str = data.get("url", "")
         self.cache: str = data.get("cache", "")
         self.file_size: int = data.get("file_size", 0)
         self.kind: str = data.get("kind", FileKind.UNKNOWN)
@@ -215,7 +208,7 @@ class Media:
 
     def __repr__(self) -> str:
         n = len(self.thumbnail) if (self.thumbnail is not None) else 0
-        return f"<thumbrella.Media {self.kind or '?'} {self.url!r} thumb={n}B>"
+        return f"<thumbrella.Media {self.kind or '?'} thumb={n}B>"
 
     def is_fresh(self) -> bool:
         """Check if the cached result is still fresh.

@@ -98,6 +98,22 @@ async fn main() -> Result<(), thumbrella::Error> {
 
 ## Result and media
 
+### Local uploads
+
+```rust
+use thumbrella_client::{Client, UploadSource};
+
+let client = Client::new(None);
+let source = UploadSource::path("photo.png").with_key("my-photo");
+let result = client.thumb(source).await?;
+```
+
+`UploadSource::reader` accepts a custom seekable reader. Standalone
+`client.upload(source).await?` returns an `UploadSession` with `url`, `ttl`,
+`bytes_sent()`, `close()`, and `closed().await`. A stable key can reuse
+thumbnail results across temporary upload URLs. Uploads also work through the
+blocking client wrapper.
+
 ### ResultData
 
 ```rust
@@ -129,7 +145,6 @@ for more details.
 
 ```rust
 media.key          // String - effective cache identity (request key or canonical URL)
-media.url          // String - simplified URL; use result.key for identity
 media.mime         // String - "image/jpeg" | "application/pdf" | ...
 media.kind         // String - "image" | "video" | "document" | "geometry" | ...
 media.extension    // String - canonical extension without a dot

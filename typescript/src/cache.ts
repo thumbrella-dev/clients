@@ -280,7 +280,7 @@ export async function putAllCaches(
       continue;
     }
     try {
-      await cache.set(identity, encodeMedia(media, identity));
+      await cache.set(identity, encodeMedia(media));
     } catch (error) {
       if (error instanceof DOMException || error instanceof RangeError) {
         console.warn("Thumbrella cache write failed", error);
@@ -319,12 +319,11 @@ function isMediaCache(cache: ClientCache): cache is Cache {
   return typeof (cache as Cache).put === "function";
 }
 
-function encodeMedia(media: Media, key: string): Uint8Array {
+function encodeMedia(media: Media): Uint8Array {
   const bytes = media.thumbnail.bytes;
   let binary = "";
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
   return new TextEncoder().encode(JSON.stringify({
-    url: key,
     mime: media.mime,
     file_size: media.fileSize,
     kind: media.kind,

@@ -57,7 +57,8 @@ class KeyTests(unittest.TestCase):
             "status": Status.SUCCESS,
             "media": {"cache": "ffffffffff:AAA"},
         })
-        self.assertTrue(fresh.is_fresh())
+        self.assertTrue(fresh.media.is_fresh())
+        self.assertFalse(hasattr(fresh, "is_fresh"))
 
     def test_caller_cache_is_forwarded_and_uncached_bypasses_the_client_cache(self):
         url = "https://media.test/model.obj"

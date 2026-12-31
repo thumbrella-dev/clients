@@ -27,7 +27,8 @@ fn parse_server_result(
 
 /// Build a client-side failure result for a request.
 fn failed_result(request: &ThumbRequest, message: &str) -> ResultData {
-    let mut result = ResultData::new(request.as_url().to_string());
+    let url = if let ThumbRequest::Upload(source) = request { source.label() } else { request.as_url().to_string() };
+    let mut result = ResultData::new(url);
     result.key = request.identity().into_owned();
     result.set_client_error(message);
     result
@@ -277,6 +278,7 @@ pub struct Client {
     backoff: Backoff,
     connect_source: ConnectSource,
     has_auth: bool,
+    headers: HashMap<String, String>,
 }
 
 impl Client {
@@ -329,7 +331,12 @@ impl Client {
             backoff: Backoff::new(),
             connect_source: cfg.source,
             has_auth,
+            headers: cfg.headers,
         }
+    }
+
+    pub async fn upload(&self, source: impl Into<crate::upload::UploadSource>) -> Result<crate::upload::UploadSession, Error> {
+        crate::upload::open(&self.base_url, &self.headers, source.into()).await
     }
 
     /// Registered cache backends.
@@ -372,7 +379,7 @@ impl Client {
             return Err(Error::Verify("Connection string is empty".into()));
         }
         let resp = self
-            .request("GET", "/health")
+            .request("GET", "/check")
             .send()
             .await
             .map_err(|e| Error::Connection(format!("{}: {e}", self.base_url)))?;
@@ -441,7 +448,7 @@ impl Client {
         let result = results.into_iter().next().unwrap();
         if !result.is_success() {
             return Err(Error::Thumb {
-                url: request.as_url().to_string(),
+                url: if let ThumbRequest::Upload(source) = &request { source.label() } else { request.as_url().to_string() },
                 status: result.status.clone(),
                 msg: result.message.clone(),
             });
@@ -482,6 +489,17 @@ impl Client {
         R: Into<ThumbRequest>,
     {
         let requests: Vec<ThumbRequest> = requests.into_iter().map(Into::into).collect();
+        if requests.iter().any(|r| matches!(r, ThumbRequest::Upload(_))) {
+            let mapping = std::sync::Arc::new(Mutex::new(HashMap::new()));
+            let results = self.upload_batch(requests.clone(), mapping.clone()).await?;
+            let mapping = mapping.lock().unwrap();
+            let mut ordered = vec![None; requests.len()];
+            for result in results {
+                let index = mapping.get(&result.url).or_else(|| mapping.get(&result.key));
+                if let Some(index) = index { ordered[*index] = Some(result); }
+            }
+            return Ok(ordered.into_iter().flatten().collect());
+        }
         let (mut done, stale_items) = self.preflight(&requests);
 
         if stale_items.is_empty() {
@@ -575,6 +593,10 @@ impl Client {
     {
         stream! {
             let requests: Vec<ThumbRequest> = requests.into_iter().map(Into::into).collect();
+            if requests.iter().any(|r| matches!(r, ThumbRequest::Upload(_))) {
+                let mut items = Box::pin(self.upload_stream(requests, None));
+                while let Some(result) = items.next().await { yield result; }
+            } else {
             let (done, stale) = self.preflight(&requests);
 
             // Resolved (cached or invalid) results first, in input order.
@@ -586,7 +608,7 @@ impl Client {
                 {
                     yield r.clone();
                 }
-            }
+                }
 
             if stale.is_empty() {
                 // nothing left to do
@@ -675,6 +697,73 @@ impl Client {
                     }
                 }
             }
+            }
+        }
+    }
+
+    async fn upload_batch(&self, requests: Vec<ThumbRequest>, mapping: std::sync::Arc<Mutex<HashMap<String, usize>>>) -> Result<Vec<ResultData>, Error> {
+        Ok(self.upload_stream(requests, Some(mapping)).collect().await)
+    }
+
+    fn upload_stream(&self, requests: Vec<ThumbRequest>, mapping: Option<std::sync::Arc<Mutex<HashMap<String, usize>>>>) -> impl Stream<Item = ResultData> + '_ {
+        stream! {
+            let mut sessions = Vec::new();
+            let mut prepared = Vec::new();
+            for (index, request) in requests.into_iter().enumerate() {
+                if let ThumbRequest::Upload(source) = request {
+                    if let Some(mapping) = &mapping {
+                        let mut mapping = mapping.lock().unwrap();
+                        mapping.insert(source.label(), index);
+                        if let Some(key) = &source.options.key { mapping.insert(key.clone(), index); }
+                    }
+                    if let Some(key) = source.options.key.as_deref()
+                        && !source.options.cache.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(UNCACHED))
+                        && let Some(media) = media_from_caches(&self.caches, key)
+                        && media.is_fresh() {
+                            let mut result = ResultData::new(source.label());
+                            result.key = key.to_string();
+                            result.status = status::SUCCESS.into();
+                            result.source = Some(source::CACHE.into());
+                            result.media = media;
+                            yield result;
+                            continue;
+                    }
+                    match self.upload(source.clone()).await {
+                        Ok(session) => {
+                            if let Some(mapping) = &mapping { mapping.lock().unwrap().insert(session.url.clone(), index); }
+                            let mut item = ThumbRequestItem::new(session.url.clone());
+                            item.key = source.options.key.clone();
+                            item.cache = source.options.cache.clone();
+                            if item.cache.is_none() && let Some(key) = &item.key
+                                && let Some(media) = media_from_caches(&self.caches, key) { item.cache = Some(media.cache); }
+                            prepared.push(ThumbRequest::Item(item));
+                            sessions.push(session);
+                        }
+                        Err(error) => {
+                            let mut result = ResultData::new(source.label());
+                            result.set_client_error(&error.to_string());
+                            yield result;
+                        }
+                    }
+                } else {
+                    if let Some(mapping) = &mapping {
+                        let mut mapping = mapping.lock().unwrap();
+                        mapping.insert(request.identity().into_owned(), index);
+                        mapping.insert(request.as_url().to_string(), index);
+                    }
+                    prepared.push(request);
+                }
+            }
+            if !prepared.is_empty() {
+                let mut results = Box::pin(self.stream(prepared));
+                while let Some(result) = results.next().await {
+                    for session in &sessions {
+                        if result.url == session.url && result.status != status::INTERMEDIATE { session.close(); }
+                    }
+                    yield result;
+                }
+            }
+            for session in sessions { session.close(); }
         }
     }
 

@@ -12,8 +12,7 @@
  * `<tbr-thumb>` element.  No other entry point exposes that machinery.
  *
  * The custom element lives here too, so `@thumbrella/client/browser` is the
- * only browser entry point.  `src/element.ts` remains as a source-compatibility
- * re-export; it is not a published package export.
+ * only browser entry point.
  */
 
 import type { CacheBackend, ClientCache } from "./cache.js";
@@ -26,6 +25,9 @@ import { Result, Media, Source, Status } from "./types.js";
 
 export { Client, parseConnect } from "./api.js";
 export { Result, Media, EncodedJpeg, Status, Source, FileKind } from "./types.js";
+export { UploadSource } from "./types.js";
+export type { UploadData, UploadInput, UploadOptions, UploadReader, UploadSpec, ThumbRequest, ThumbRequestItem } from "./types.js";
+export { UploadSession } from "./upload.js";
 export { createMemoryCache } from "./cache.js";
 export type { CacheBackend, ClientCache } from "./cache.js";
 

@@ -8,11 +8,12 @@ import {
   requestIdentity,
 } from "./cache.js";
 import { CLIENT_MAJOR_MINOR } from "./version.js";
-import type { ThumbRequest } from "./types.js";
+import type { ThumbRequest, UploadInput, UploadOptions } from "./types.js";
 import {
   Result,
   Media,
   EncodedJpeg,
+  UploadSource,
   Status,
   Source,
   UNCACHED,
@@ -20,6 +21,7 @@ import {
   ConnectionError,
   TimeoutError,
 } from "./types.js";
+import { asUploadSource, UploadSession } from "./upload.js";
 
 //  constants 
 
@@ -180,7 +182,7 @@ export class Client {
 
   private async verifyOnce(): Promise<this> {
     if (!this.connect.trim()) throw new VerifyError("Connection string is empty");
-    const resp = await this.request("GET", "/health");
+    const resp = await this.request("GET", "/check");
     if (!resp.ok) {
       const statusText = resp.statusText ? ` ${resp.statusText.toLowerCase()}` : "";
       throw new VerifyError(
@@ -249,6 +251,14 @@ export class Client {
   }
 
   /**
+   * Open a standalone upload. The returned URL is usable while the session is
+   * open; await `session.closed` to keep serving ranges, or call `close()`.
+   */
+  upload(input: UploadInput, options: UploadOptions = {}): Promise<UploadSession> {
+    return UploadSession.open(this.baseUrl, this.headers, input, options);
+  }
+
+  /**
    * Generate multiple thumbnail results.
    *
    * Generate a list of {@link Result} objects for the given URLs. The returned
@@ -265,7 +275,7 @@ export class Client {
   async batch(requests: readonly ThumbRequest[]): Promise<Result[]> {
     const resolved = requests.map(resolveRequest);
     const collected = new Map<string, Result>();
-    for await (const r of this.stream(requests)) {
+    for await (const r of this.streamResolved(resolved)) {
       if (r.status !== Status.INTERMEDIATE) {
         collected.set(resultIdentity(r), r);
         // Older servers omit `key`; remember the echoed URL as a fallback.
@@ -296,6 +306,10 @@ export class Client {
    * See https://thumbrella.dev/docs/api/batch.html for server details.
    */
   async *stream(requests: readonly ThumbRequest[]): AsyncGenerator<Result> {
+    yield* this.streamResolved(requests.map(resolveRequest));
+  }
+
+  private async *streamResolved(requests: readonly ResolvedRequest[]): AsyncGenerator<Result> {
     // Split into server-sized chunks.
     for (let i = 0; i < requests.length; i += BATCH_MAX_ITEMS) {
       const chunk = requests.slice(i, i + BATCH_MAX_ITEMS);
@@ -304,8 +318,7 @@ export class Client {
   }
 
   /** Internal: stream a single chunk of at most BATCH_MAX_ITEMS requests. */
-  private async *_streamChunk(requests: readonly ThumbRequest[]): AsyncGenerator<Result> {
-    const resolved = requests.map(resolveRequest);
+  private async *_streamChunk(resolved: readonly ResolvedRequest[]): AsyncGenerator<Result> {
     const { done, stale } = await preflightUrls(resolved, this.caches);
 
     for (const request of resolved) {
@@ -318,97 +331,129 @@ export class Client {
     const host = resolveHost(this.baseUrl);
     checkBackoff(host);
 
-    const pending = new Map<string, ResolvedRequest>();
-    for (const item of stale) pending.set(item.request.identity, item.request);
-    const body = JSON.stringify({ items: stale.map((item) => item.wire) });
-    const url = `${this.baseUrl}/batch`;
+    const sessions = new Map<string, UploadSession>();
+    const controller = stale.some((item) => item.request.upload) ? new AbortController() : undefined;
+    const ready: typeof stale = [];
     try {
-      notifyRequest(this, stale.map((item) => item.request.url));
-      const resp = await fetch(url, {
-        method: "POST",
-        headers: {
-          ...this.headers,
-          "Content-Type": "application/json",
-          Accept: "application/x-ndjson",
-        },
-        body,
-      });
+      const prepared = await Promise.all(stale.map(async (item) => {
+        if (!item.request.upload) return { item };
+        try {
+          const session = await this.upload(item.request.upload);
+          sessions.set(item.request.identity, session);
+          item.request.url = session.url;
+          item.wire.url = session.url;
+          return { item };
+        } catch (error) {
+          return { item, error };
+        }
+      }));
+      for (const entry of prepared) {
+        if ("error" in entry) {
+          yield Result.clientFail(entry.item.request.url, `upload failed: ${entry.error}`, entry.item.request.identity);
+        } else {
+          ready.push(entry.item);
+        }
+      }
+      if (ready.length === 0) return;
 
-      recordBackoff(host, resp.status === 429 || resp.status === 503);
+      const pending = new Map<string, ResolvedRequest>();
+      for (const item of ready) pending.set(item.request.identity, item.request);
+      const body = JSON.stringify({ items: ready.map((item) => item.wire) });
+      const url = `${this.baseUrl}/batch`;
+      try {
+        notifyRequest(this, ready.map((item) => item.request.url));
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: {
+            ...this.headers,
+            "Content-Type": "application/json",
+            Accept: "application/x-ndjson",
+          },
+          body,
+          ...(controller ? { signal: controller.signal } : {}),
+        });
 
-      if (!resp.ok || !resp.body) {
+        recordBackoff(host, resp.status === 429 || resp.status === 503);
+
+        if (!resp.ok || !resp.body) {
+          for (const request of pending.values()) {
+            yield Result.clientFail(request.url, `stream error (${resp.status})`, request.identity);
+          }
+          return;
+        }
+
+        const reader = resp.body
+          .pipeThrough(new TextDecoderStream())
+          .getReader();
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += value;
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            const resultData = parseBatchLine(trimmed);
+            if (!resultData) continue;
+            const itemUrl = resultData.url as string | undefined;
+            const pendingRequest = findPending(
+              pending,
+              String(resultData.key ?? itemUrl ?? ""),
+              itemUrl,
+            );
+            const cacheEnabled = pendingRequest ? !pendingRequest.noCache : true;
+            const result = await resultFromServer(
+              resultData, this.caches, this.baseUrl, url, cacheEnabled,
+            );
+            // Only a terminal result completes a request. Intermediate results
+            // must not remove it from `pending`, otherwise an interrupted stream
+            // leaves that element stuck in the loading state forever.
+            if (itemUrl && resultData.status !== Status.INTERMEDIATE) {
+              const completed = settlePending(pending, result, itemUrl);
+              if (completed) sessions.get(completed.identity)?.close();
+            }
+            yield result;
+          }
+        }
+        if (buffer.trim()) {
+          const resultData = parseBatchLine(buffer.trim());
+          if (resultData) {
+            const itemUrl = resultData.url as string | undefined;
+            const pendingRequest = findPending(
+              pending,
+              String(resultData.key ?? itemUrl ?? ""),
+              itemUrl,
+            );
+            const cacheEnabled = pendingRequest ? !pendingRequest.noCache : true;
+            const result = await resultFromServer(
+              resultData, this.caches, this.baseUrl, url, cacheEnabled,
+            );
+            if (itemUrl && resultData.status !== Status.INTERMEDIATE) {
+              const completed = settlePending(pending, result, itemUrl);
+              if (completed) sessions.get(completed.identity)?.close();
+            }
+            yield result;
+          }
+        }
+      } catch (error) {
         for (const request of pending.values()) {
-          yield Result.clientFail(request.url, `stream error (${resp.status})`, request.identity);
+          yield Result.clientFail(
+            request.url,
+            sessions.get(request.identity)?.error?.message ?? `stream connection lost: ${error}`,
+            request.identity,
+          );
         }
-        return;
+        pending.clear();
       }
 
-      const reader = resp.body
-        .pipeThrough(new TextDecoderStream())
-        .getReader();
-      let buffer = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += value;
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          const resultData = parseBatchLine(trimmed);
-          if (!resultData) continue;
-          const itemUrl = resultData.url as string | undefined;
-          const pendingRequest = findPending(
-            pending,
-            String(resultData.key ?? itemUrl ?? ""),
-            itemUrl,
-          );
-          const cacheEnabled = pendingRequest ? !pendingRequest.noCache : true;
-          const result = await resultFromServer(
-            resultData, this.caches, this.baseUrl, url, cacheEnabled,
-          );
-          // Only a terminal result completes a request. Intermediate results
-          // must not remove it from `pending`, otherwise an interrupted stream
-          // leaves that element stuck in the loading state forever.
-          if (itemUrl && resultData.status !== Status.INTERMEDIATE) {
-            settlePending(pending, result, itemUrl);
-          }
-          yield result;
-        }
-      }
-      if (buffer.trim()) {
-        const resultData = parseBatchLine(buffer.trim());
-        if (resultData) {
-          const itemUrl = resultData.url as string | undefined;
-          const pendingRequest = findPending(
-            pending,
-            String(resultData.key ?? itemUrl ?? ""),
-            itemUrl,
-          );
-          const cacheEnabled = pendingRequest ? !pendingRequest.noCache : true;
-          const result = await resultFromServer(
-            resultData, this.caches, this.baseUrl, url, cacheEnabled,
-          );
-          if (itemUrl && resultData.status !== Status.INTERMEDIATE) {
-            settlePending(pending, result, itemUrl);
-          }
-          yield result;
-        }
-      }
-    } catch (error) {
       for (const request of pending.values()) {
-        yield Result.clientFail(
-          request.url,
-          `stream connection lost: ${error}`,
-          request.identity,
-        );
+        yield Result.clientFail(request.url, sessions.get(request.identity)?.error?.message ?? "stream connection lost", request.identity);
       }
-      pending.clear();
-    }
-
-    for (const request of pending.values()) {
-      yield Result.clientFail(request.url, "stream connection lost", request.identity);
+    } finally {
+      controller?.abort();
+      for (const session of sessions.values()) session.close();
     }
   }
 
@@ -498,6 +543,8 @@ interface ResolvedRequest {
   url: string;
   key?: string;
   identity: string;
+  upload?: UploadSource;
+  invalid?: string;
   /** True when the caller supplied the `uncached` sentinel. */
   noCache: boolean;
   /** Base wire item, including any future per-request fields. */
@@ -528,18 +575,49 @@ function resolveRequest(request: ThumbRequest): ResolvedRequest {
       wire: { url: request },
     };
   }
-  const { key: rawKey, cache: rawCache, ...rest } = request;
+  if (request instanceof UploadSource) return resolveUpload(request);
+  const { key: rawKey, cache: rawCache, upload, ...rest } = request;
+  if (upload !== undefined) {
+    const source = asUploadSource(upload);
+    const resolved = resolveUpload(source, rawKey, rawCache, rest);
+    if (request.url !== undefined) resolved.invalid = "request cannot include both url and upload";
+    return resolved;
+  }
   const key = rawKey?.trim() || undefined;
-  const wire: WireItem = { ...rest, url: request.url };
+  const url = request.url ?? "";
+  const wire: WireItem = { ...rest, url };
   if (key) wire.key = key;
   else delete wire.key;
   if (typeof rawCache === "string") wire.cache = rawCache;
   else delete wire.cache;
   return {
-    url: request.url,
+    url,
     key,
-    identity: requestIdentity(request.url, key),
+    identity: requestIdentity(url, key),
     noCache: isUncached(rawCache),
+    wire,
+  };
+}
+
+let uploadId = 0;
+
+function resolveUpload(
+  source: UploadSource,
+  rawKey?: string,
+  rawCache?: string,
+  rest: Record<string, unknown> = {},
+): ResolvedRequest {
+  const key = rawKey?.trim() || source.options.key?.trim() || undefined;
+  const cache = rawCache ?? source.options.cache;
+  const wire: WireItem = { ...rest, url: "" };
+  if (key) wire.key = key;
+  if (typeof cache === "string") wire.cache = cache;
+  return {
+    url: source.label,
+    key,
+    identity: key ?? `upload:${++uploadId}`,
+    upload: source,
+    noCache: isUncached(cache),
     wire,
   };
 }
@@ -579,9 +657,10 @@ function settlePending(
   pending: Map<string, ResolvedRequest>,
   result: Result,
   itemUrl: string,
-): void {
+): ResolvedRequest | undefined {
   const request = findPending(pending, resultIdentity(result), itemUrl);
   if (request) pending.delete(request.identity);
+  return request;
 }
 
 /**
@@ -643,6 +722,27 @@ async function preflightUrls(
   const stale: { request: ResolvedRequest; wire: WireItem }[] = [];
 
   for (const request of requests) {
+    if (request.invalid) {
+      done.set(request.identity, Result.clientFail(request.url, request.invalid, request.identity));
+      continue;
+    }
+    if (request.upload) {
+      if (request.noCache || !request.key) {
+        stale.push({ request, wire: { ...request.wire } });
+        continue;
+      }
+      const media = await mediaFromCaches(caches, "", request.key);
+      if (media?.isFresh()) {
+        const result = new Result({ key: request.identity, url: request.url, status: Status.SUCCESS, source: Source.CACHE });
+        result.media = media;
+        done.set(request.identity, result);
+        continue;
+      }
+      const wire = { ...request.wire };
+      if (wire.cache === undefined && media?.cache) wire.cache = media.cache;
+      stale.push({ request, wire });
+      continue;
+    }
     if (!request.url || (!request.url.includes("://") && !isAbsolutePath(request.url))) {
       done.set(request.identity, Result.clientFail(request.url, "invalid URL", request.identity));
       continue;

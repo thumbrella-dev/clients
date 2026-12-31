@@ -13,12 +13,14 @@
 mod cache;
 mod client;
 mod types;
+mod upload;
 
 #[cfg(feature = "blocking")]
 pub mod blocking;
 
 pub use cache::{Cache, MemoryCache, media_from_caches, put_all_caches, remove_from_caches};
 pub use client::Client;
+pub use upload::{UploadOptions, UploadReader, UploadSession, UploadSource};
 pub use types::{
     Error, Media, ResultData, ThumbRequest, ThumbRequestItem, Thumbnail, UNCACHED, source, status,
 };

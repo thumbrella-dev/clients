@@ -1,12 +1,14 @@
 /**
- * check.ts - pretty-print Thumbrella results for one or more URLs.
+ * check.ts - pretty-print Thumbrella results for URLs or local uploads.
  *
  * Usage:
- *   npx tsx scripts/check.ts [--uncached] <url> [url ...]
+ *   npx tsx scripts/check.ts [--uncached] [--upload] <url-or-path> [...]
  */
 
+import { resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client, Result } from "../src/index.js";
-import type { ThumbRequest } from "../src/index.js";
+import type { ThumbRequest, UploadInput, UploadReader } from "../src/index.js";
 
 //  ANSI helpers (zero dependencies)
 
@@ -122,40 +124,101 @@ function printResult(r: Result): void {
   console.log();
 }
 
-const USAGE = "usage: npx tsx scripts/check.ts [--uncached] <url> [url ...]";
+const USAGE = "usage: npx tsx scripts/check.ts [--uncached] [--upload] <url-or-path> [url-or-path ...]";
 
-async function main(): Promise<void> {
+export function parseCheckArgs(args: readonly string[]): { help: boolean; uncached: boolean; upload: boolean; inputs: string[] } {
   let uncached = false;
-  const urls: string[] = [];
+  let upload = false;
+  const inputs: string[] = [];
 
-  for (const arg of process.argv.slice(2)) {
+  for (const arg of args) {
     if (arg === "--uncached") {
       uncached = true;
+    } else if (arg === "--upload") {
+      upload = true;
     } else if (arg === "--help" || arg === "-h") {
-      console.log(USAGE);
-      console.log("  --uncached  bypass the cache for every request");
-      return;
+      return { help: true, uncached, upload, inputs };
     } else if (arg.startsWith("-") && arg !== "-") {
-      console.error(`unknown option: ${arg}`);
-      console.error(USAGE);
-      process.exit(2);
+      throw new Error(`unknown option: ${arg}`);
     } else {
-      urls.push(arg);
+      inputs.push(arg);
     }
   }
 
-  if (urls.length === 0) {
-    console.error(USAGE);
-    process.exit(2);
+  return { help: false, uncached, upload, inputs };
+}
+
+export async function uploadInput(value: string): Promise<UploadInput> {
+  if (value.startsWith("file://")) return fileURLToPath(value);
+  if (!/^https?:\/\//i.test(value)) return value;
+
+  const url = new URL(value);
+  const head = await fetch(url, { method: "HEAD" });
+  const headSize = head.headers.get("content-length");
+  let size = head.ok && headSize !== null ? Number(headSize) : NaN;
+  let headers = head.headers;
+  if (!Number.isSafeInteger(size) || size < 0) {
+    const probe = await fetch(url, { headers: { Range: "bytes=0-0" } });
+    const range = /^bytes 0-0\/(\d+)$/.exec(probe.headers.get("content-range") ?? "");
+    if (probe.status === 416 && probe.headers.get("content-range") === "bytes */0") {
+      size = 0;
+    } else if (probe.status !== 206 || !range) {
+      throw new Error("upload URL must provide a size or support byte ranges");
+    } else {
+      size = Number(range[1]);
+    }
+    headers = probe.headers;
+    await probe.body?.cancel();
   }
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error("upload URL has an invalid size");
+
+  const segment = url.pathname.split("/").at(-1) ?? "";
+  let filename = segment;
+  try { filename = decodeURIComponent(segment); } catch { /* retain the URL-encoded name */ }
+  const reader: UploadReader = {
+    size,
+    filename: filename || undefined,
+    mime: headers.get("content-type") ?? head.headers.get("content-type") ?? undefined,
+    etag: headers.get("etag") ?? head.headers.get("etag") ?? undefined,
+    modified: headers.get("last-modified") ?? head.headers.get("last-modified") ?? undefined,
+    async read(offset, length) {
+      if (offset >= size || length === 0) return new Uint8Array();
+      const end = Math.min(size, offset + length) - 1;
+      const response = await fetch(url, { headers: { Range: `bytes=${offset}-${end}` } });
+      if (response.status !== 206) throw new Error(`upload URL ignored range request (${response.status})`);
+      const contentRange = response.headers.get("content-range");
+      if (contentRange && contentRange !== `bytes ${offset}-${end}/${size}`) {
+        throw new Error("upload URL returned an unexpected range");
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length !== end - offset + 1) throw new Error("upload URL returned an incomplete range");
+      return bytes;
+    },
+  };
+  return reader;
+}
+
+async function main(): Promise<void> {
+  const args = parseCheckArgs(process.argv.slice(2));
+  if (args.help) {
+    console.log(USAGE);
+    console.log("  --uncached  bypass the cache for every request");
+    console.log("  --upload    upload paths, file:// URLs, or HTTP(S) URLs via byte ranges");
+    return;
+  }
+  if (args.inputs.length === 0) throw new Error(USAGE);
 
   const tbr = await new Client().verify();
-
-  // Bypassing the cache means sending request objects rather than bare URLs;
-  // the `"uncached"` sentinel is the client's documented cache bypass.
-  const requests: readonly ThumbRequest[] = uncached
-    ? urls.map((url) => ({ url, cache: "uncached" }))
-    : urls;
+  const requests: ThumbRequest[] = [];
+  for (const input of args.inputs) {
+    if (args.upload) {
+      requests.push({ upload: await uploadInput(input), ...(args.uncached ? { cache: "uncached" } : {}) });
+    } else if (args.uncached) {
+      requests.push({ url: input, cache: "uncached" });
+    } else {
+      requests.push(input);
+    }
+  }
 
   const results = await tbr.batch(requests);
   for (const r of results) {
@@ -163,7 +226,16 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err.message);
-  process.exit(1);
-});
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((err) => {
+    console.error(err.message);
+    if (err.message === USAGE) {
+      process.exitCode = 2;
+    } else if (err.message.startsWith("unknown option:")) {
+      console.error(USAGE);
+      process.exitCode = 2;
+    } else {
+      process.exitCode = 1;
+    }
+  });
+}

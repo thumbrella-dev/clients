@@ -60,7 +60,6 @@ fn server(item: Value, streaming: bool, cached: bool) -> (String, std::thread::J
 
 fn cached_media() -> Media {
     Media {
-        url: URL.split('?').next().unwrap().into(),
         cache: "1:old".into(),
         thumbnail: Thumbnail::from(b"ABC".to_vec()),
         placeholder: "vector".into(),
@@ -118,7 +117,6 @@ async fn not_modified_preserves_metadata_and_adopts_only_explicit_tokens() {
             assert_eq!(result.status, status::SUCCESS);
             assert_eq!(result.media.cache, token.unwrap_or("1:old"));
             assert_eq!(result.media.thumbnail, original.thumbnail);
-            assert_eq!(result.media.url, original.url);
             assert_eq!(result.media.placeholder, original.placeholder);
             assert_eq!(result.media.mime, original.mime);
             assert_eq!(result.media.kind, original.kind);
@@ -135,7 +133,7 @@ async fn not_modified_preserves_metadata_and_adopts_only_explicit_tokens() {
                 }
             }
             if token == Some(renewed.as_str()) {
-                assert!(result.is_fresh());
+                assert!(result.media.is_fresh());
                 let variant = URL.replace("first", "second");
                 // The listener has closed: any regression that sends another request fails.
                 for next_streaming in [false, true] {

@@ -22,3 +22,6 @@ export {
   TimeoutError,
 } from "./types.js";
 export type { ThumbRequest, ThumbRequestItem } from "./types.js";
+export { UploadSource } from "./types.js";
+export type { UploadData, UploadInput, UploadOptions, UploadReader, UploadSpec } from "./types.js";
+export { UploadSession } from "./upload.js";

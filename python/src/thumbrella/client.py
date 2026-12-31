@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import asyncio
 from urllib.parse import urljoin
 from typing import Any, AsyncIterator, Mapping, Sequence, Union
 
@@ -20,6 +21,7 @@ from .constants import DEFAULT_BASE, HTTP_TIMEOUT, Source, Status, BATCH_MAX_ITE
 from .result import Result, EncodedJpeg
 from .errors import ConnectionError, TimeoutError, VerifyError, ThumbError
 from .http import parse_connect, requests_json, aio_ndjson
+from .upload import UploadSession, UploadSource, as_source, open_upload, sync_run
 
 #: A thumbnail request value: a plain URL string, or a mapping with ``url`` and
 #: an optional ``key`` and ``cache``.  ``cache`` is forwarded to the server
@@ -27,7 +29,7 @@ from .http import parse_connect, requests_json, aio_ndjson
 #: additional mapping entries are forwarded to the server as-is, so future
 #: per-request options need no client change.  Both forms are accepted
 #: everywhere requests are taken.
-ThumbRequest = Union[str, Mapping[str, Any]]
+ThumbRequest = Union[str, Mapping[str, Any], UploadSource]
 
 
 class Client:
@@ -43,8 +45,7 @@ class Client:
     result objects will have a placeholder or failure image, even if one could
     not be rendered.
 
-    The ``stream()`` is asynchronous and requires an additional optional
-    dependency on `aiohttp`.
+    The ``stream()`` is asynchronous and uses `aiohttp`.
 
     Creating the client makes no immediate connection to the server. When a
     connection is misconfigured calls will still provide ``Result`` objects with
@@ -128,7 +129,7 @@ class Client:
             raise VerifyError("Connection string is empty")
         try:
             data = requests_json(
-                self.session, self.host_name, self.base_url, "GET", "/health",
+                self.session, self.host_name, self.base_url, "GET", "/check",
             )
         except (ConnectionError, TimeoutError) as exc:
             raise VerifyError(
@@ -199,6 +200,19 @@ class Client:
         """
         return self.batch((url, ))[0].verify()
 
+    def upload(self, source: Any, **options: Any) -> UploadSession:
+        """Open a local upload session; use async_upload in an async event loop."""
+        return sync_run(self.async_upload(source, **options))
+
+    async def async_upload(self, source: Any, **options: Any) -> UploadSession:
+        """Open a local upload and return its URL and live session."""
+        parsed = as_source(source)
+        if options:
+            values = {**parsed.__dict__, **options}
+            values.pop("source")
+            parsed = UploadSource(parsed.source, **values)
+        return await open_upload(self.base_url, self.session.headers, parsed)
+
     def batch(self, urls: Sequence[ThumbRequest]) -> list[Result]:
         """Generate multiple thumbnail results.
 
@@ -222,6 +236,8 @@ class Client:
             results = tbr.batch(urls)
             print([f"{r.status} {r.url}" for r in results])
         """
+        if any(isinstance(u, UploadSource) or isinstance(u, Mapping) and "upload" in u for u in urls):
+            return sync_run(self._upload_batch_sync(urls))
         done, stale = _preflight_urls(urls, self.caches)
 
         if stale:
@@ -262,8 +278,7 @@ class Client:
         Media that requires longer rendering can receive intermediate updates
         and placeholders as they are processed.
 
-        This async method requires the optional ``aiohttp`` module to be
-        importable. If the module cannot be found this raises an exception.
+        This async method uses ``aiohttp`` for the HTTP transport.
 
         Every url will receive one result in the iterator, on success or failure.
         Some media also receives intermediate results as the thumbnail is
@@ -288,6 +303,10 @@ class Client:
             async for result in tbr.stream(urls):
                 print([f"{r.status} {r.url}" for r in results])
         """
+        if any(isinstance(u, UploadSource) or isinstance(u, Mapping) and "upload" in u for u in urls):
+            async for result in self._upload_stream(urls):
+                yield result
+            return
         done, stale = _preflight_urls(urls, self.caches)
         for url, _key, identity in (_resolve_request(u) for u in urls):
             result = done.get(identity) or done.get(url)
@@ -345,6 +364,79 @@ class Client:
 
             for identity, (item_url, _item_key) in pending.items():
                 yield Result.client_fail(item_url, msg or "stream connection lost", identity)
+
+    async def _upload_batch(self, urls: Sequence[ThumbRequest]) -> list[Result]:
+        mapping: dict[str, int] = {}
+        results = [result async for result in self._upload_stream(urls, mapping) if result.status != Status.INTERMEDIATE]
+        ordered: dict[int, Result] = {}
+        for result in results:
+            index = mapping.get(result.url)
+            if index is None:
+                index = mapping.get(result.key)
+            if index is not None:
+                ordered[index] = result
+        return [ordered[index] for index in range(len(urls)) if index in ordered]
+
+    async def _upload_batch_sync(self, urls: Sequence[ThumbRequest]) -> list[Result]:
+        try:
+            return await self._upload_batch(urls)
+        finally:
+            await self.close()
+
+    async def _upload_stream(self, urls: Sequence[ThumbRequest], mapping: dict[str, int] | None = None) -> AsyncIterator[Result]:
+        prepared = []
+        sessions = []
+        try:
+            for index, item in enumerate(urls):
+                if isinstance(item, UploadSource):
+                    source = item
+                    request = {"upload": item}
+                elif isinstance(item, Mapping) and "upload" in item:
+                    source = as_source(item["upload"])
+                    request = dict(item)
+                else:
+                    if mapping is not None:
+                        mapping[_resolve_request(item)[2]] = index
+                        mapping[_resolve_request(item)[0]] = index
+                    prepared.append((item, item))
+                    continue
+                key = request.get("key") or source.key
+                cache = request.get("cache") or source.cache
+                if mapping is not None:
+                    if key: mapping[key] = index
+                    mapping[source.label] = index
+                if key and not _is_uncached(cache):
+                    media = media_from_caches(self.caches, "", key)
+                    if media is not None and media.is_fresh():
+                        yield Result({"key": key, "url": source.label, "status": Status.SUCCESS, "source": Source.CACHE}, media=media)
+                        continue
+                    if cache is None and media is not None:
+                        cache = media.cache
+                try:
+                    session = await self.async_upload(source)
+                except Exception as error:
+                    yield Result.client_fail(source.label, str(error), key)
+                    continue
+                sessions.append(session)
+                if mapping is not None:
+                    mapping[session.url] = index
+                wire = {k: v for k, v in request.items() if k != "upload"}
+                wire["url"] = session.url
+                if key:
+                    wire["key"] = key
+                if cache:
+                    wire["cache"] = cache
+                prepared.append((wire, session))
+            for i in range(0, len(prepared), BATCH_MAX_ITEMS):
+                chunk = prepared[i:i + BATCH_MAX_ITEMS]
+                async for result in self.stream([wire for wire, _ in chunk]):
+                    for wire, session in chunk:
+                        if isinstance(session, UploadSession) and result.url == session.url and result.status != Status.INTERMEDIATE:
+                            session.close()
+                    yield result
+        finally:
+            for session in sessions:
+                session.close()
 
     def reset_caches(self) -> None:
         """Reset all attached caches.

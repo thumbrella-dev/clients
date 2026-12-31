@@ -15,7 +15,7 @@ has packages for other languages and environments. See
 ## Features
 
 - Client defaults to synchronous requests with [requests](https://pypi.org/project/requests/)
-- Async support via `thumbrella-client[async]` using [aiohttp](https://pypi.org/project/aiohttp/)
+- Async and upload support using [aiohttp](https://pypi.org/project/aiohttp/)
 - Single call efficiently processes multiple thumbnails in parallel
 - Persistent client caching integrates with server and HTTP
 - Placeholders for failures, even if disconnected or misconfigured
@@ -25,7 +25,8 @@ has packages for other languages and environments. See
 
 ## Quickstart
 
-Install with your package manager of choice using `thumbrella-client` or `thumbrella-client[async]`.
+Install with your package manager of choice using `thumbrella-client`. The
+`[async]` extra remains available for compatibility.
 
 ```bash
 uv add thumbrella-client
@@ -79,6 +80,24 @@ Every URL gets a `Result` — even failures produce a result with a placeholder
 image and an error message. Use `result.verify()` to raise an exception on
 failure, or check `result.is_success()` for inline handling.
 
+### Local uploads
+
+Pass `UploadSource` or `{"upload": "photo.png"}` to `thumb`, `batch`, or
+`stream`. A stable `key` lets temporary upload URLs share cached thumbnails.
+
+```python
+from thumbrella import UploadSource
+
+result = tbr.thumb(UploadSource("photo.png", key="my-photo", etag="v1"))
+result = tbr.thumb({"upload": "photo.png", "key": "my-photo"})
+```
+
+For standalone use, `client.upload(path)` opens a session with `url`, `ttl`,
+`bytes_sent`, and `close()`. In async code, use `await client.async_upload(path)`
+and `await session.closed`. Synchronous calls use a shared background event
+loop internally. Seekable custom readers provide `size` and
+`read(offset, length)`, returning bytes or an awaitable.
+
 ### Connect Strings
 
 The client reads `$TBR_CONNECT` by default. Pass a connect string to override:
@@ -121,7 +140,6 @@ https://thumbrella.dev/docs/client/#result
 ### Media
 
 ```python
-media.url          # str — simplified URL; use result.key for identity
 media.mime         # "image/jpeg" | "application/pdf" | ...
 media.kind         # "image" | "video" | "document" | "vector" | "geometry" | ...
 media.file_size    # int — original file size in bytes

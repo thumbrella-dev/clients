@@ -43,35 +43,36 @@ async def gallery(urls_file: Path, out_dir: Path) -> None:
     new_cache: dict[str, str] = {}
     new_count, unchanged, failed = 0, 0, 0
 
-    async for result in tbr.stream(urls):
-        # Restore cache token so the server can 304 on unchanged media.
-        if result.url in prev_cache:
-            result.cache = prev_cache[result.url]
-
-        if result.is_success():
-            if result.is_fresh():
+    requests = [
+        {"url": url, "cache": prev_cache[url]} if url in prev_cache else url
+        for url in urls
+    ]
+    async for result in tbr.stream(requests):
+        if result.is_success() and result.media is not None:
+            media = result.media
+            if media.is_fresh():
                 unchanged += 1
             else:
                 new_count += 1
 
-            if result.cache:
-                new_cache[result.url] = result.cache
+            if media.cache:
+                new_cache[result.url] = media.cache
 
             # Decode with PIL, deduplicated by thumbnail content key.
-            img = image_cache.get(result.thumbnail.key)
+            img = image_cache.get(media.thumbnail.key)
             if img is None and image_loader is not None:
-                img = image_loader(result.thumbnail.io)
-                image_cache[result.thumbnail.key] = img
+                img = image_loader(media.thumbnail.io)
+                image_cache[media.thumbnail.key] = img
 
             # Save thumbnail.
             stem = result.url.rstrip("/").split("/")[-1] or "thumb"
             safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in stem)
             path = out_dir / f"{safe}.jpg"
-            path.write_bytes(result.thumbnail.bytes)
+            path.write_bytes(media.thumbnail.bytes)
 
             w, h = img.size if img else (0, 0)
-            tag = "(cached)" if result.is_fresh() else ""
-            print(f"  {tag:9s}{result.kind:8s} {w:>4d}x{h:<4d}  {result.mime:20s}  {result.url}")
+            tag = "(cached)" if media.is_fresh() else ""
+            print(f"  {tag:9s}{media.kind:8s} {w:>4d}x{h:<4d}  {media.mime:20s}  {result.url}")
         else:
             failed += 1
             print(f"  FAIL    {result.status:16s}  {result.url}")

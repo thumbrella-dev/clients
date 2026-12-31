@@ -10,6 +10,11 @@ from thumbrella.constants import Source, Status
 
 
 class CacheKeyTests(unittest.TestCase):
+    def test_media_has_no_source_url(self):
+        media = Media({"url": "https://example.com/a.png", "cache": "1:tok"})
+        self.assertFalse(hasattr(media, "url"))
+        self.assertFalse(hasattr(Result({"url": "https://example.com/a.png"}).media, "url"))
+
     def test_signed_variants_share_one_entry(self):
         a = "https://CDN.Example.com/path/File.JPG?X-Amz-Signature=aaa#frag"
         b = "https://cdn.example.com/path/File.JPG?X-Amz-Signature=bbb"

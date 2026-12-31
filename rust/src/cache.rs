@@ -228,7 +228,6 @@ mod tests {
         let a = "https://CDN.Example.com/path/File.JPG?X-Amz-Signature=aaa#frag";
         let b = "https://cdn.example.com/path/File.JPG?X-Amz-Signature=bbb";
         let media = Media {
-            url: a.to_string(),
             cache: "1:tok".to_string(),
             ..Default::default()
         };

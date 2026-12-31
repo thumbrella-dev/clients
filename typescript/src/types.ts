@@ -54,12 +54,58 @@ export type FileKind = (typeof FileKind)[keyof typeof FileKind];
 
 //  Request values
 
+/** Seekable local data supplied by an application instead of a file or Blob. */
+export interface UploadReader {
+  size: number;
+  filename?: string;
+  mime?: string;
+  modified?: string | number | Date;
+  read(offset: number, length: number): Uint8Array | ArrayBuffer | Promise<Uint8Array | ArrayBuffer>;
+}
+
+/** Local data: a Node filename, browser File/Blob, or a seekable reader. */
+export type UploadData = string | Blob | UploadReader;
+
+/** Optional upload metadata. Size is inferred unless explicitly supplied. */
+export interface UploadOptions {
+  size?: number;
+  filename?: string;
+  extension?: string;
+  mime?: string;
+  etag?: string;
+  modified?: string | number | Date;
+  key?: string;
+  cache?: string;
+}
+
+/** Object form of an upload, useful when composing requests without a class. */
+export type UploadSpec = UploadOptions & { source: UploadData };
+
+/** A reusable, typed local source for `thumb`, `batch`, `stream`, or `upload`. */
+export class UploadSource {
+  readonly source: UploadData;
+  readonly options: UploadOptions;
+
+  constructor(source: UploadData, options: UploadOptions = {}) {
+    this.source = source;
+    this.options = { ...options };
+  }
+
+  /** A stable label for client-side errors before a server URL exists. */
+  get label(): string {
+    if (typeof this.source === "string") return this.source;
+    const named = this.source as { name?: string; filename?: string };
+    return this.options.filename || named.name || named.filename || "upload";
+  }
+}
+
+export type UploadInput = UploadData | UploadSpec | UploadSource;
+
 /**
  * Object form of a thumbnail request.
  *
- * The `url` is the source to thumbnail.  The optional `key` overrides the
- * cache identity for that request, which is useful when the same object is
- * addressed by multiple, changing URLs (signed storage links, for example).
+ * Use `url` for a remote source or `upload` for local data. The optional `key`
+ * overrides the cache identity, including across temporary upload URLs.
  *
  * The optional `cache` value is forwarded to the server unchanged.  Pass
  * {@link UNCACHED} (`"uncached"`) to bypass the client's internal caches and
@@ -68,12 +114,11 @@ export type FileKind = (typeof FileKind)[keyof typeof FileKind];
  * Any other properties are passed through to the server as-is.  This keeps
  * the client forward compatible as new per-request options are added.
  */
-export interface ThumbRequestItem {
-  url: string;
+export type ThumbRequestItem = {
   key?: string;
   cache?: string;
   [field: string]: unknown;
-}
+} & ({ url: string; upload?: never } | { url?: never; upload: UploadInput });
 
 /**
  * A thumbnail request: a plain URL string, or an object carrying a URL and an
@@ -87,7 +132,7 @@ export interface ThumbRequestItem {
  * await tbr.batch([{ url: "https://example.com/a.jpg", key: "avatar/1" }]);
  * ```
  */
-export type ThumbRequest = string | ThumbRequestItem;
+export type ThumbRequest = string | ThumbRequestItem | UploadSource;
 
 //  EncodedJpeg 
 
@@ -190,13 +235,6 @@ export class EncodedJpeg {
  * See https://thumbrella.dev/docs/result for full documentation.
  */
 export class Media {
-  /**
-   * Informational URL reported by the server.
-   *
-   * This is not the request identity and must not be used as a cache key.
-   * Use {@link Result.key} for identity and caching.
-   */
-  url: string;
   thumbnail: EncodedJpeg;
   mime: string;
   /** File-size in bytes from `Content-Length` (0 if unknown). */
@@ -211,7 +249,6 @@ export class Media {
   placeholder: string;
 
   constructor(data: Record<string, unknown>) {
-    this.url = (data.url as string) ?? "";
     this.mime = (data.mime as string) ?? "application/octet-stream";
     this.fileSize = (data.file_size as number) ?? 0;
     this.kind = (data.kind as string) ?? FileKind.UNKNOWN;
@@ -376,11 +413,6 @@ export class Result {
 
   isSuccess(): boolean {
     return this.status === Status.SUCCESS || this.status === Status.INTERMEDIATE;
-  }
-
-  /** Compatibility convenience; prefer `media.isFresh()`. */
-  isFresh(): boolean {
-    return this.media?.isFresh() ?? false;
   }
 
   verify(): this {

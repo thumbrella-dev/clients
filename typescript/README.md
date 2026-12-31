@@ -18,7 +18,7 @@ requests, caching, batching, or streaming directly.
 
 ## Features
 
-- Zero runtime dependencies, only needs `fetch`
+- Uses `fetch` and WebSockets; Node 18 includes a small WebSocket fallback
 - Runs in Node 18+, Deno, Bun, and modern browsers
 - `<tbr-thumb>` web component for browser environments
 - Single call efficiently processes multiple thumbnails in parallel
@@ -87,6 +87,58 @@ for await (const result of tbr.stream(mediaUrls)) {
 await tbr.thumb({ url: "https://demo.thumbrella.dev/media/padres-stereo.exr?sig=1", key: "padres" });
 ```
 
+## Local uploads
+
+Pass local data under `upload`; a remote `url` and `upload` are mutually
+exclusive. Node accepts a filename; browsers accept `File`, `Blob`, or a
+seekable `UploadReader`. The SDK opens the WebSocket, services range requests,
+and closes it when the thumbnail request finishes.
+
+```ts
+import { Client, UploadSource } from "@thumbrella/client";
+
+const tbr = new Client("http://localhost:3114");
+const file = new UploadSource("photo.png", {
+  key: "my-photo", // stable cache identity across temporary upload URLs
+  etag: "version-1",
+});
+const result = await tbr.thumb(file);
+// Equivalent: await tbr.thumb({ upload: file, key: "my-photo" });
+// Also accepted: await tbr.thumb({ upload: "photo.png" });
+```
+
+`UploadSource` options include `filename`, `extension`, `mime`, `etag`,
+`modified` (`Date`, Unix seconds/milliseconds, or HTTP date), and optional
+`size` to validate a known length. File/Blob metadata is inferred when
+available. A custom reader provides `size` and
+`read(offset, length): Uint8Array | ArrayBuffer | Promise<...>`. No whole-file
+hash is computed by default.
+
+For manual use, `client.upload(file)` returns an `UploadSession` with `url`,
+`ttl` (seconds), `bytesSent`, `close()`, and `closed`. The URL is a temporary bearer
+capability; keep the session open while another caller uses it. The standalone
+script prints only the URL and stays alive until the server closes it. It exits
+nonzero if no media bytes were sent:
+
+```bash
+npx tsx scripts/upload.ts --connect http://localhost:3114 ./photo.png
+```
+
+To thumbnail a local file directly from the diagnostic script:
+
+```bash
+npx tsx scripts/check.ts --upload ./photo.png
+```
+
+`--upload` applies to every positional input and also accepts `file://` URLs.
+An HTTP(S) URL passed with `--upload` is read through byte ranges from that
+origin; omit the flag to let Thumbrella fetch it normally. It can be combined
+with `--uncached`.
+
+Upload results echo the temporary URL once opened; failures before readiness
+use the local filename or `upload` as their label. With a stable `key`, a
+fresh cached result can return without opening a WebSocket.
+
 ## Result and media
 
 ### Result
@@ -117,7 +169,6 @@ for more details.
 ### Media
 
 ```ts
-media.url          // string - informational, canonicalized url
 media.mime         // string - "image/jpeg" | "application/pdf" | ...
 media.kind         // string - "image" | "video" | "document" | "geometry" | ...
 media.extension    // string - canonical extension without a dot
@@ -175,8 +226,7 @@ functionality used by the component.
 
 ### Where to Run It
 
-The client uses only `fetch` and standard APIs, so it works anywhere modern JS
-runs. The same `import` works in:
+The client uses `fetch`, WebSockets, and standard APIs. The same `import` works in:
 
 - **Node 18+** - server-side scripts, workers, CI pipelines
 - **Browsers** - directly in a `<script type="module">` or bundled with your SPA

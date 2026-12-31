@@ -5,8 +5,8 @@
  *
  * The server echoes the URL it was given in Result.url, so a client can match
  * an answer to a request by string equality.  Two signed variants of one
- * object stay two distinct results.  Media.url is informational and is never
- * used as a cache key or identity.
+ * object stay two distinct results. The top-level result key, not media, is
+ * used as cache identity.
  */
 
 import assert from "node:assert/strict";
@@ -239,7 +239,7 @@ async function testIntermediateDoesNotWinCache(): Promise<void> {
   const last = await iter.next();
   assert.equal(last.value?.status, Status.SUCCESS);
   assert.equal(last.value?.url, requested, "the result keeps the requested URL");
-  assert.equal(last.value?.media?.url, canonical, "media.url stays informational");
+  assert.equal("url" in (last.value?.media ?? {}), false, "media no longer carries a URL");
   assert.equal(last.value?.media?.placeholder, "", "the final result is not a placeholder");
   await iter.return?.(undefined);
 
@@ -314,9 +314,9 @@ async function testNotModifiedRenewsOnlyCacheToken(): Promise<void> {
     const [result] = await client.batch([url]);
     assert.ok(result.media);
     assert.equal(result.media.cache, renewed, "304 must adopt the server's new token");
-    assert.equal(result.isFresh(), true);
+    assert.equal(result.media.isFresh(), true);
     assert.deepEqual(result.media.thumbnail.bytes, new Uint8Array([65, 66, 67]));
-    for (const key of ["url", "placeholder", "mime", "kind", "extension", "fileSize", "properties"] as const) {
+    for (const key of ["placeholder", "mime", "kind", "extension", "fileSize", "properties"] as const) {
       assert.deepEqual(result.media[key], original[key], `304 must preserve cached ${key}`);
     }
     if (caches[0] instanceof MemoryCache) {
@@ -356,7 +356,7 @@ async function testNotModifiedMissingAndEmptyTokens(): Promise<void> {
       assert.deepEqual(result.media.thumbnail.bytes, new Uint8Array([65, 66, 67]));
       const uncacheable = "cache" in (serverMedia ?? {});
       assert.equal(result.media.cache, uncacheable ? "" : "1:old");
-      assert.equal(result.isFresh(), false);
+      assert.equal(result.media.isFresh(), false);
       for (const cache of caches) {
         const stored = await mediaFromCaches([cache], url);
         if (uncacheable) {
@@ -488,13 +488,23 @@ function testResultStatusHelpers(): void {
   ] as const) {
     const result = new Result({ url: "https://media.test/x", status });
     assert.equal(result.isSuccess(), expected, status);
+    assert.equal("isFresh" in result, false);
   }
+}
+
+async function testVerifyUsesCheck(): Promise<void> {
+  globalThis.fetch = async (input) => {
+    assert.equal(String(input), "https://server.test/check");
+    return new Response(JSON.stringify({ status: "ok", thumbrella: 2 }));
+  };
+  await new Client({ connect: "https://server.test", caches: [] }).verify();
 }
 
 async function main(): Promise<void> {
   try {
     await testRemoveFromCaches();
     testResultStatusHelpers();
+    await testVerifyUsesCheck();
     await testExactEcho();
     await testDistinctVariants();
     await testRevalidation();

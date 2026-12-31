@@ -32,10 +32,8 @@ documents, 3d geometry, and more. This client makes it straightforward to use
 advanced server features; advanced caching, partial file reads, streaming
 asynchronous batch results, fallbacks, rate control, and more.
 
-The `Client.stream()` method provides asynchronous and efficient results. These
-require the optional dependency ``aiohttp``. This can be installed
-independently, or included with thumbrella as a feature, installing
-``thumbrella-client[async]``.
+The `Client.stream()` method provides asynchronous and efficient results.
+The async HTTP and upload transport uses ``aiohttp``.
 
 """
 
@@ -44,6 +42,7 @@ from .result import EncodedJpeg, Media, Result
 from .cache import Cache, MemoryCache
 from .constants import Source, Status, FileKind, UNCACHED
 from .errors import ThumbError, ConnectionError, TimeoutError, VerifyError, ServerError
+from .upload import UploadReader, UploadSession, UploadSource
 
 __all__ = [
     "Client",
@@ -62,4 +61,7 @@ __all__ = [
     "TimeoutError",
     "VerifyError",
     "ServerError",
+    "UploadReader",
+    "UploadSession",
+    "UploadSource",
 ]

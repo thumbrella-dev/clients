@@ -218,7 +218,6 @@ fn failed_thumbnail() -> Thumbnail {
 /// See <https://thumbrella.dev/docs/result> for full documentation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Media {
-    pub url: String,
     #[serde(default)]
     pub thumbnail: Thumbnail,
     #[serde(default)]
@@ -241,7 +240,6 @@ impl Default for Media {
     /// A failed result: an empty media record with a placeholder JPEG.
     fn default() -> Self {
         Self {
-            url: String::new(),
             thumbnail: failed_thumbnail(),
             mime: "image/jpeg".to_string(),
             file_size: 0,
@@ -259,11 +257,8 @@ impl Media {
     ///
     /// The thumbnail is the shared placeholder JPEG, so every result carries an
     /// image even when no server was contacted.
-    pub fn failed(url: &str) -> Self {
-        Self {
-            url: url.to_string(),
-            ..Self::default()
-        }
+    pub fn failed() -> Self {
+        Self::default()
     }
 
     /// True when the cache token is still fresh and reusable.
@@ -298,13 +293,32 @@ impl Media {
 /// let plain = ThumbRequest::from("https://example.com/a.jpg");
 /// let keyed = ThumbRequest::keyed("https://example.com/a.jpg?sig=1", "avatar/1");
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 pub enum ThumbRequest {
     /// Bare URL string.
     Url(String),
     /// Object form with a URL and optional cache key.
     Item(ThumbRequestItem),
+    /// Local upload.
+    Upload(crate::upload::UploadSource),
+}
+
+impl Serialize for ThumbRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Url(url) => url.serialize(serializer),
+            Self::Item(item) => item.serialize(serializer),
+            Self::Upload(source) => Err(serde::ser::Error::custom(format!("upload source {} cannot be serialized; use Client::upload", source.label()))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ThumbRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(url) = value.as_str() { return Ok(Self::Url(url.to_string())); }
+        serde_json::from_value(value).map(Self::Item).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Object form of a thumbnail request.
@@ -336,6 +350,11 @@ impl ThumbRequestItem {
             url: url.into(),
             ..Self::default()
         }
+    }
+
+    /// Construct an upload request from a local source.
+    pub fn upload(source: crate::upload::UploadSource) -> ThumbRequest {
+        ThumbRequest::Upload(source)
     }
 
     /// Set the cache identity override.
@@ -389,11 +408,14 @@ impl ThumbRequest {
         Self::Item(ThumbRequestItem::new(url).with_key(key))
     }
 
+    pub fn upload(source: crate::upload::UploadSource) -> Self { Self::Upload(source) }
+
     /// The source URL.
     pub fn as_url(&self) -> &str {
         match self {
             Self::Url(url) => url,
             Self::Item(item) => &item.url,
+            Self::Upload(_) => "",
         }
     }
 
@@ -402,6 +424,7 @@ impl ThumbRequest {
         match self {
             Self::Url(_) => None,
             Self::Item(item) => item.key.as_deref().filter(|k| !k.is_empty()),
+            Self::Upload(source) => source.options.key.as_deref().filter(|k| !k.is_empty()),
         }
     }
 
@@ -413,6 +436,7 @@ impl ThumbRequest {
         match self {
             Self::Url(_) => None,
             Self::Item(item) => item.cache.as_deref(),
+            Self::Upload(source) => source.options.cache.as_deref(),
         }
     }
 
@@ -423,8 +447,15 @@ impl ThumbRequest {
 
     /// Effective cache identity: the caller key, otherwise the canonical URL.
     pub fn identity(&self) -> Cow<'_, str> {
+        if let Self::Upload(source) = self {
+            return Cow::Owned(self.key().map(str::to_string).unwrap_or_else(|| source.label()));
+        }
         crate::cache::request_identity(self.as_url(), self.key())
     }
+}
+
+impl From<crate::upload::UploadSource> for ThumbRequest {
+    fn from(source: crate::upload::UploadSource) -> Self { Self::Upload(source) }
 }
 
 impl From<String> for ThumbRequest {
@@ -536,7 +567,7 @@ impl ResultData {
     }
 
     pub fn new(url: String) -> Self {
-        let media = Media::failed(&url);
+        let media = Media::failed();
         Self {
             key: url.clone(),
             url,
@@ -550,11 +581,6 @@ impl ResultData {
             media,
             raw: serde_json::Value::Null,
         }
-    }
-
-    /// Compatibility convenience; prefer `Media::is_fresh`.
-    pub fn is_fresh(&self) -> bool {
-        self.media.is_fresh()
     }
 
     /// Effective cache identity, tolerating older servers without `key`.
@@ -668,5 +694,13 @@ mod tests {
         let thumb = Thumbnail::from(data.clone());
         assert_eq!(thumb.as_ref(), data.as_slice());
         assert_eq!(thumb.bytes(), data.as_slice());
+    }
+
+    #[test]
+    fn media_has_no_source_url() {
+        let media = Media::default();
+        assert!(serde_json::to_value(media).unwrap().get("url").is_none());
+        let media: Media = serde_json::from_value(serde_json::json!({"url": "https://example.com/a.png"})).unwrap();
+        assert!(serde_json::to_value(media).unwrap().get("url").is_none());
     }
 }
