@@ -2,8 +2,10 @@
 
 ## Development
 
+- Add `upload` field or `UploadInfo` for requests  /typescript /rust /python
+- Remove `url` field from all Media results  /typescript /rust /python
 - Ensure Media has is_fresh (or isFresh) on all clients  /typescript /rust
-- Ensure Result also has a fresh check, although it is soft deprecated  /python
+- Remove is_fresh check on Result  /python
 
 ## 2.3.1 - 2026/11/04 
 
